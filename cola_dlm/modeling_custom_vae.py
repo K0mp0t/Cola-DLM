@@ -363,7 +363,7 @@ class CustomTextVAEModel(PreTrainedModel):
                 CustomTransformerEncoderLayer(item.input_size, num_heads=self.num_heads, dim_feedforward=item.input_size*4, output_size=item.output_size, 
                 dropout=self.dropout, activation=self.act, layer_norm_type=self.layer_norm_type, layer_norm_eps=self.layer_norm_eps, rope_theta=self.rope_theta)
             )
-            encoder_mergers.append(CustomTextVAEConfig.allowed_mergers[item.merger_name][0](item.merge_ratio, item.output_size, item.merge_window_width))
+            encoder_mergers.append(CustomTextVAEConfig.allowed_mergers[item.merger_name](item.merge_ratio, item.output_size, item.merge_window_width))
 
             decoder_blocks.append(
                 CustomTransformerEncoderLayer(item.output_size, num_heads=self.num_heads, dim_feedforward=item.output_size*4, output_size=item.input_size, 
@@ -371,7 +371,7 @@ class CustomTextVAEModel(PreTrainedModel):
             )
 
             decoder_unmergers.append(
-                CustomTextVAEConfig.allowed_mergers[item.unmerger_name][1](item.merge_ratio, item.output_size, item.unmerge_window_width)
+                CustomTextVAEConfig.allowed_unmergers[item.unmerger_name](item.merge_ratio, item.output_size, item.unmerge_window_width)
             )
 
         self.encoder_blocks = nn.ModuleList(encoder_blocks)
@@ -411,7 +411,7 @@ class CustomTextVAEModel(PreTrainedModel):
     def encode(self, x, attention_mask=None):
         if attention_mask is not None:
             if isinstance(attention_mask, torch.Tensor):
-                mutable_attention_mask = attention_mask.clone()
+                mutable_attention_mask = [e for e in attention_mask.clone()]
             else:
                 mutable_attention_mask = attention_mask.copy()
         else:

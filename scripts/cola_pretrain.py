@@ -25,6 +25,7 @@ import math
 import os
 import random
 import time
+import socket
 from contextlib import nullcontext
 
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
@@ -96,6 +97,8 @@ args = parser.parse_args()
 # ---------------------------------------------------------------------------
 # DDP / device init
 # ---------------------------------------------------------------------------
+
+hostname = socket.gethostname()
 if "RANK" in os.environ:
     dist.init_process_group(backend="nccl")
     ddp_rank = int(os.environ["RANK"])
@@ -161,6 +164,9 @@ dit_config = ColaDiTConfig(
     block_size=args.dit_block_size,
 )
 dit = ColaDiTModel(dit_config).to(device).train()
+
+torch.cuda.empty_cache()
+torch.cuda.reset_peak_memory_stats()
 
 default_block_size = dit.block_size
 latent_dim = vae.config.latent_dim
@@ -576,7 +582,7 @@ if use_muon:
 else:
     print0(f"LR schedule (adamw): warmup {args.adamw_warmup_steps} steps, cosine decay")
 print0(f"Prompt-block prob: {args.prompt_block_prob}")
-print0(f"Starting training for {num_iterations} iterations...")
+print(f"[host: {hostname}, rank{ddp_rank}] Starting training for {num_iterations} iterations...")
 
 smooth_loss = 0.0
 smooth_relative_error = 0.0
@@ -655,8 +661,7 @@ for step in range(num_iterations):
     debiased_relative = smooth_relative_error / (1 - ema_beta ** (step + 1))
 
     if step % 10 == 0 or last_step:
-        free, total = torch.cuda.mem_get_info(device)
-        mem_used_MB = round((total - free) / 1024 ** 2)
+        mem_used_MB = round(torch.cuda.max_memory_allocated() / 1024 / 1024)
         print0(f"step {step:06d} | loss: {debiased:.6f} | relative_error: {debiased_relative:.6f} | lr_mul: {lrm:.4f} | dt: {dt * 1000:.0f}ms | mem usage (MB): {mem_used_MB}")
 
     wandb_run.log({

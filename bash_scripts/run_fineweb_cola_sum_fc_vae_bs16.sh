@@ -6,14 +6,14 @@ torchrun \
     --nnodes=1 \
     --nproc-per-node=gpu \
     --rdzv-backend=c10d \
-    ../scripts/cola_pretrain_custom_bidirectional_vae.py \
+    ../scripts/cola_pretrain_custom_vae.py \
     -- \
-    --dit-heads 16 \
-    --vae-path ../hf_models/custom_sum_fc_vae_fineweb \
+    --dit-heads 8 \
+    --vae-path ../../languageVAE/experiments/sum_fc_fineweb_16000steps_0712 \
     --data-dir /scratch/users/k25137033/dlms/languageVAE/data/fineweb \
     --attn-backend sdpa \
     --optimizer adamw \
-    --run="fineweb_custom_sum_fc_vae_bs16_2b" \
+    --run="fineweb_custom_sum_fc_vae_causal" \
     --device-batch-size 2 \
     --dit-block-size 16 \
     --total-batch-size 524288 \

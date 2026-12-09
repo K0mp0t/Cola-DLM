@@ -81,10 +81,19 @@ class CustomTextVAEConfig(PretrainedConfig):
 
     model_type = "custom_text_vae"
     allowed_mergers = {
-        'mlp': (MLPPatchMerger, MLPPatchUnMerger),
-        'linear': (LinearPatchMerger, LinearPatchUnMerger),
-        'sum': (SumPatchMerger, SumPatchUnMerger),
-        'pr': (PerceiverResamplerMerger, None)
+        'mlp': MLPPatchMerger, 
+        'linear': LinearPatchMerger, 
+        'sum': SumPatchMerger, 
+        'pr': PerceiverResamplerMerger,
+        'sum_norm': SumNormPatchMerger
+    }
+
+    allowed_unmergers = {
+        'mlp': MLPPatchUnMerger, 
+        'linear': LinearPatchUnMerger, 
+        'sum': SumPatchUnMerger, 
+        'residual': ResidualPatchUnMerger,
+        'residual_norm': ResidualNormPatchUnMerger
     }
 
     def __init__(
@@ -149,7 +158,7 @@ class CustomTextVAEConfig(PretrainedConfig):
         else:
             if isinstance(compression_config[0], dict):
                 compression_config = [CompressionConfigItem(**e) for e in compression_config]
-            assert all(e.merger_name in self.allowed_mergers and e.unmerger_name in self.allowed_mergers 
+            assert all(e.merger_name in self.allowed_mergers and e.unmerger_name in self.allowed_unmergers 
                 and e.merge_window_width % e.merge_ratio == 0 and e.unmerge_window_width % e.merge_ratio == 0 for e in compression_config)
             self.compression_config = compression_config
 

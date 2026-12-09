@@ -22,10 +22,10 @@ class LinearPatchMerger(nn.Module):
         if attention_mask is not None:
             if attention_mask.ndim == 4:
                 b, _, l1, l2 = attention_mask.shape
-                attention_mask = attention_mask.view(b, 1, self.merge_window_width, l1 // self.merge_window_width, 
-                    self.merge_window_width, l2 // self.merge_window_width)
+                attention_mask = attention_mask.view(b, 1, l1 // self.merge_ratio, self.merge_ratio, 
+                    l2 // self.merge_ratio, self.merge_ratio)
 
-                attention_mask = torch.sum(attention_mask, dim=(2, 4), dtype=torch.bool)
+                attention_mask = attention_mask.any(dim=(3, 5))
 
                 attention_mask = attention_mask.repeat_interleave(self.merge_window_width // self.merge_ratio, 2)
                 attention_mask = attention_mask.repeat_interleave(self.merge_window_width // self.merge_ratio, 3)
@@ -92,10 +92,10 @@ class MLPPatchMerger(nn.Module):
         if attention_mask is not None:
             if attention_mask.ndim == 4:
                 b, _, l1, l2 = attention_mask.shape
-                attention_mask = attention_mask.view(b, 1, self.merge_window_width, l1 // self.merge_window_width, 
-                    self.merge_window_width, l2 // self.merge_window_width)
+                attention_mask = attention_mask.view(b, 1, l1 // self.merge_ratio, self.merge_ratio, 
+                    l2 // self.merge_ratio, self.merge_ratio)
 
-                attention_mask = torch.sum(attention_mask, dim=(2, 4), dtype=torch.bool)
+                attention_mask = attention_mask.any(dim=(3, 5))
 
                 attention_mask = attention_mask.repeat_interleave(self.merge_window_width // self.merge_ratio, 2)
                 attention_mask = attention_mask.repeat_interleave(self.merge_window_width // self.merge_ratio, 3)
@@ -153,7 +153,7 @@ class SumPatchMerger(nn.Module):
         self.merge_window_width = merge_window_width
 
         if merge_window_width > merge_ratio:
-            print('Passing merge_window_width > merge_ratio to a SumPatchMerger wont have any effect')
+            print(f'Passing merge_window_width > merge_ratio to a {self.__class__.__name__} wont have any effect')
 
     def forward(self, x, attention_mask=None):
         if self.merge_ratio == 1:
@@ -162,10 +162,10 @@ class SumPatchMerger(nn.Module):
         if attention_mask is not None:
             if attention_mask.ndim == 4:
                 b, _, l1, l2 = attention_mask.shape
-                attention_mask = attention_mask.view(b, 1, self.merge_ratio, l1 // self.merge_ratio, 
-                    self.merge_ratio, l2 // self.merge_ratio)
+                attention_mask = attention_mask.view(b, 1, l1 // self.merge_ratio, self.merge_ratio, 
+                    l2 // self.merge_ratio, self.merge_ratio)
 
-                attention_mask = torch.sum(attention_mask, dim=(2, 4), dtype=torch.bool)
+                attention_mask = attention_mask.any(dim=(3, 5))
             else:
                 raise NotImplementedError(f'Sum patch merger is not implemented for attention_mask.ndim={attention_mask.ndim}')
 
@@ -174,6 +174,44 @@ class SumPatchMerger(nn.Module):
 
         x = x.view(x.shape[0], -1, self.merge_ratio, x.shape[-1]) 
         x = x.sum(dim=2)
+
+        return x, attention_mask
+
+
+class SumNormPatchMerger(nn.Module):
+    def __init__(self, merge_ratio, hidden_size, merge_window_width):
+        super().__init__()
+
+        self.hidden_size = hidden_size
+        self.merge_ratio = merge_ratio
+        self.merge_window_width = merge_window_width
+
+        if merge_ratio > 1:
+            self.norm = nn.RMSNorm(hidden_size, eps=1e-6)
+
+        if merge_window_width > merge_ratio:
+            print(f'Passing merge_window_width > merge_ratio to a {self.__class__.__name__} wont have any effect')
+
+    def forward(self, x, attention_mask=None):
+        if self.merge_ratio == 1:
+            return x, attention_mask
+
+        if attention_mask is not None:
+            if attention_mask.ndim == 4:
+                b, _, l1, l2 = attention_mask.shape
+                attention_mask = attention_mask.view(b, 1, l1 // self.merge_ratio, self.merge_ratio, 
+                    l2 // self.merge_ratio, self.merge_ratio)
+
+                attention_mask = attention_mask.any(dim=(3, 5))
+            else:
+                raise NotImplementedError(f'Sum patch merger is not implemented for attention_mask.ndim={attention_mask.ndim}')
+
+        if x.shape[1] % self.merge_ratio != 0:
+            x = F.pad(x, (0, 0, 0, self.merge_ratio - x.shape[1] % self.merge_ratio), value=0)
+
+        x = x.view(x.shape[0], -1, self.merge_ratio, x.shape[-1]) 
+        x = x.sum(dim=2)
+        x = self.norm(x)
 
         return x, attention_mask
 
@@ -187,13 +225,76 @@ class SumPatchUnMerger(nn.Module):
         self.merge_window_width = merge_window_width
 
         if merge_window_width > merge_ratio:
-            print('Passing merge_window_width > merge_ratio to a SumPatchMerger wont have any effect')
+            print(f'Passing merge_window_width > merge_ratio to a {self.__class__.__name__} wont have any effect')
 
     def forward(self, x):
         if self.merge_ratio == 1:
             return x
 
-        x = x.repeat_interleave(2, dim=1)
+        x = x.repeat_interleave(self.merge_ratio, dim=1)
+
+        return x
+
+
+class ResidualPatchUnMerger(nn.Module):
+    def __init__(self, merge_ratio, hidden_size, merge_window_width):
+        super().__init__()
+
+        self.hidden_size = hidden_size
+        self.merge_ratio = merge_ratio
+        self.merge_window_width = merge_window_width
+
+        if merge_ratio > 1:
+            self.residual_connection = nn.Linear(hidden_size, hidden_size * merge_ratio)
+
+        if merge_window_width > merge_ratio:
+            print(f'Passing merge_window_width > merge_ratio to a {self.__class__.__name__} wont have any effect')
+
+    def forward(self, x):
+        if self.merge_ratio == 1:
+            return x
+
+        B, l, E = x.shape
+
+        residual_x = self.residual_connection(x)
+        x = x.repeat_interleave(self.merge_ratio, dim=1)
+
+        x = x + residual_x.reshape(B, l*self.merge_ratio, self.hidden_size)
+
+        return x
+
+
+class ResidualNormPatchUnMerger(nn.Module):
+    def __init__(self, merge_ratio, hidden_size, merge_window_width):
+        super().__init__()
+
+        self.hidden_size = hidden_size
+        self.merge_ratio = merge_ratio
+        self.merge_window_width = merge_window_width
+        self.c = 0.1
+
+        if merge_ratio > 1:
+            self.residual_connection = nn.Linear(hidden_size, hidden_size * merge_ratio, bias=False)
+
+        if merge_window_width > merge_ratio:
+            print(f'Passing merge_window_width > merge_ratio to a {self.__class__.__name__} wont have any effect')
+
+    def forward(self, x):
+        if self.merge_ratio == 1:
+            return x
+
+        B, l, E = x.shape
+
+        # [B, l, E] -> [B, l, E * M] -> [B, l * M, E]
+        residual_x = self.residual_connection(x).reshape(B, l*self.merge_ratio, self.hidden_size)
+        # [B, l, E] -> [B, l * M, E]
+        x = x.repeat_interleave(self.merge_ratio, dim=1)
+
+        # [B, l * M, 1]
+        x_rms = torch.sqrt(x.float().square().mean(dim=-1, keepdim=True))
+        residual_x_rms = torch.sqrt(residual_x.float().square().mean(dim=-1, keepdim=True) + 1e-6)
+
+        x = x + self.c * (x_rms / residual_x_rms).to(x.dtype) * residual_x
 
         return x
 
@@ -359,10 +460,11 @@ class PerceiverResamplerMerger(nn.Module):
 
             attention_mask = torch.stack(window_masks, dim=1).flatten(0, 1)
             
-            # if we added padding before, we need two know which elements are pads
+            # if we added padding before, we need to know which elements are pads
+            # so this wont work:
             # attention_mask = attention_mask[:, :, -1]
-
-            attention_mask = attention_mask.sum(dim=2) != 0
+            # but this will:
+            attention_mask = attention_mask.any(dim=2)
             attention_mask = attention_mask.unsqueeze(2).repeat(1, 1, self.merge_window_width // self.merge_ratio, 1)
 
         x = x.reshape(-1, self.merge_window_width, H)
