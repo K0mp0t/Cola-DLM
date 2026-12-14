@@ -13,7 +13,7 @@ torchrun \
     --data-dir /scratch/users/k25137033/dlms/languageVAE/data/fineweb \
     --attn-backend sdpa \
     --optimizer adamw \
-    --run="fineweb_custom_sum_fc_vae_causal_fulleval" \
+    --run="fineweb_custom_sum_fc_vae_causal" \
     --device-batch-size 32 \
     --dit-block-size 16 \
     --total-batch-size 524288 \
