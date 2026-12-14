@@ -462,6 +462,8 @@ class CustomTextVAEModel(PreTrainedModel):
                     mutable_attention_mask[i] = attention_mask_
 
         else:
+            mutable_attention_mask = torch.stack(mutable_attention_mask)
+
             emb = self.input_embedding(x)
 
             for block, merger in zip(self.encoder_blocks, self.encoder_mergers):

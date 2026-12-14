@@ -88,8 +88,10 @@ parser.add_argument("--prompt-block-prob", type=float, default=0.05)
 parser.add_argument("--eval-every", type=int, default=250, help="-1 = disable")
 parser.add_argument("--eval-steps", type=int, default=20)
 parser.add_argument("--save-every", type=int, default=1000, help="-1 = save only at end")
+parser.add_argument("--val-guidance-scale", type=float, default=7.0)
 # Data
 parser.add_argument("--data-dir", type=str, default="cache_nanochat/base_data_climbmix")
+parser.add_argument("--val-data-dirs", type=str, default=list(), nargs="*")
 # Attention backend
 parser.add_argument("--attn-backend", type=str, default="naive", choices=["naive", "sdpa", "flex"],
                     help="Attention backend: 'naive' (manual matmul), 'sdpa' (PyTorch SDPA), 'flex' (FlexAttention)")
@@ -139,6 +141,7 @@ from cola_dlm import ColaTextVAEModel, ColaDiTModel
 from cola_dlm.modeling_custom_vae import CustomTextVAEModel
 from cola_dlm.configuration_cola_dit import ColaDiTConfig
 from cola_dlm.attention_utils import create_2l_block_causal_mask
+from cola_dlm.inference import sample_with_strategies
 
 attn_backend = args.attn_backend
 if attn_backend != "naive":
@@ -354,10 +357,18 @@ train_loader = pretrain_data_loader(
     args.tokenizer_path, data_dir, args.device_batch_size, args.max_seq_len,
     split="train", device=device, bos_token_id=100257
 )
+
 val_loader = pretrain_data_loader(
     args.tokenizer_path, data_dir, args.device_batch_size, args.max_seq_len,
     split="val", device=device, bos_token_id=100257
 )
+
+additional_val_loaders = dict()
+for val_data_dir in args.val_data_dirs:
+    basename = os.path.basename(val_data_dir)
+    print(f'adding an additional val dataloader from {val_data_dir} with name {basename}')
+    additional_val_loaders[basename] = pretrain_data_loader(args.tokenizer_path, val_data_dir, args.device_batch_size, args.max_seq_len, 
+        split="val", device=device, bos_token_id=100257)
 
 # ---------------------------------------------------------------------------
 # Block size sampling
@@ -600,6 +611,174 @@ def evaluate(dit_model, eval_steps):
     return avg_loss, avg_relative_error, relative_errors_bins.tolist()
 
 
+def full_evaluate(dit, vae, val_loader, eval_steps):
+    dit.eval()
+    vae.eval()
+
+    accs = list()
+
+    for i, batch in enumerate(val_loader):
+        if i >= eval_steps:
+            break
+
+        target_tokens, pred_tokens = full_evaluate_batch(batch, dit, vae)
+        accs.append(target_tokens[:, 0] == pred_tokens[:, 0])
+
+    accs = torch.cat(accs)
+
+    return accs.float().mean().item()
+
+
+def full_evaluate_batch(batch, dit, vae):
+    inputs, targets, _ = batch
+
+    block_size = dit.block_size
+
+    if hasattr(vae, "sequence_compression_ratio"):
+        patch_size = vae.sequence_compression_ratio
+    elif hasattr(vae, "patch_size"):
+        patch_size = vae.patch_size
+    else:
+        patch_size = 1
+
+    chunk_size = block_size * patch_size
+    
+    batch_size = inputs.shape[0]
+    num_blocks = inputs.shape[1] // chunk_size
+    
+    input_blocks = inputs[:, :-chunk_size]
+    target_blocks = inputs[:, -chunk_size:]
+    
+    target_tokens = target_blocks.clone()
+
+    with torch.autocast(device_type="cuda", dtype=torch.bfloat16), torch.no_grad():
+        encoded_input_blocks = torch.stack(vae.encode(input_blocks).latents_list)
+
+    latent_size = encoded_input_blocks.shape[-1]
+    
+    txt_prefix = encoded_input_blocks.view(batch_size, -1, latent_size)
+    
+    txt_shape_prefix = torch.as_tensor([e.shape[0] for e in txt_prefix], device=device).unsqueeze(1)
+    
+    txt_prefix = txt_prefix.reshape(-1, txt_prefix.shape[-1])
+    ts_prefix = torch.zeros(txt_prefix.shape[0], device=device, dtype=torch.bfloat16)
+    
+    for block in dit.blocks:
+        block.set_kv_cache(False)
+    
+    with torch.autocast(device_type="cuda", dtype=torch.bfloat16), torch.no_grad():
+        _ = dit(
+            txt=txt_prefix,
+            txt_shape=txt_shape_prefix,
+            txt_q_shape=txt_shape_prefix,
+            timestep=ts_prefix,
+            update_kv=True,
+            use_kv_cache=True,
+        )
+        
+    per_sample_seed_env = os.environ.get("COLA_INFER_PER_SAMPLE_NOISE_SEED", "189833").strip()
+    base_seed = int(per_sample_seed_env)
+    noise_3d = torch.empty(batch_size, block_size, latent_size, device=device)
+    for b in range(batch_size):
+        sid = b
+        if sid is None:
+            sid = b
+        try:
+            sid_int = int(sid)
+        except (TypeError, ValueError):
+            import zlib
+
+            sid_int = zlib.crc32(str(sid).encode("utf-8")) & 0xFFFFFFFF
+        g = torch.Generator(device=device)
+        g.manual_seed(base_seed + sid_int * 1_000)
+        noise_3d[b] = torch.randn(block_size, latent_size, device=device, generator=g)
+    txt_z0 = noise_3d.view(batch_size * block_size, latent_size)
+    
+    txt_shape_cum = txt_shape_prefix + dit.block_size
+    txt_q_shape = torch.full((batch_size, 1), fill_value=dit.block_size, dtype=torch.long, device=device)
+    
+    # target_velocity = txt_z0 - targets.reshape(txt_z0.shape)
+    txt = txt_z0.clone()
+
+    denoising_step = 0
+
+    cfg_scale_first_block = (
+        torch.tensor(
+            [args.val_guidance_scale if p.shape[0] > 0 else 1.0 for p in input_blocks],
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        .repeat_interleave(block_size)
+        .unsqueeze(-1)
+    )
+
+    dt = T / 16
+    
+    for timestep_num in range(16):
+        t_curr = T - dt * timestep_num
+        t_next = T - dt * (timestep_num + 1)
+
+        if isinstance(t_curr, float) or (torch.is_tensor(t_curr) and len(t_curr.shape) == 0):
+            ts_batch = torch.full((txt.shape[0],), t_curr, device=device)
+        elif torch.is_tensor(t_curr) and len(t_curr.shape) == 1:
+            ts_batch = torch.empty((batch_size, dit.block_size), device=device)
+            for i, t_curr_ in enumerate(t_curr):
+                ts_batch[i] = t_curr_
+            ts_batch = ts_batch.reshape(-1)
+        else:
+            raise NotImplementedError()
+        
+        txt_bf16 = txt.to(torch.bfloat16)
+        ts_bf16 = ts_batch.to(torch.bfloat16)
+        
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16), torch.no_grad():
+            drift_cond = dit(
+                txt=txt_bf16,
+                txt_shape=txt_shape_cum,
+                txt_q_shape=txt_q_shape,
+                timestep=ts_bf16,
+                update_kv=False,
+                use_kv_cache=True,
+            ).txt_sample
+    
+            drift_uncond = dit(
+                txt=txt_bf16,
+                txt_shape=txt_q_shape,
+                txt_q_shape=txt_q_shape,
+                timestep=ts_bf16,
+                update_kv=False,
+                use_kv_cache=False,
+            ).txt_sample
+    
+        s = cfg_scale_first_block if step == 0 else GUIDANCE_SCALE
+        drift = s * (drift_cond - drift_uncond) + drift_uncond
+        txt = txt - drift * dt
+
+        denoising_step += 1
+
+    concatenated_latent = torch.cat([txt_prefix.reshape(batch_size, -1, latent_size), txt.reshape(batch_size, dit.block_size, latent_size)], dim=1)
+    
+    with torch.autocast(device_type="cuda", dtype=torch.bfloat16), torch.no_grad():
+        if isinstance(vae, ColaTextVAEModel):
+            txt_shape = torch.as_tensor([e.shape[0] for e in concatenated_latent], dtype=torch.long).unsqueeze(1)
+            output_concatenated = vae.decode(concatenated_latent.view(-1, concatenated_latent.shape[-1]), txt_shape=txt_shape, txt_q_shape=txt_shape, update_kv=False)
+            output_concatenated = output_concatenated.reshape(concatenated_latent.shape[0], concatenated_latent.shape[1], -1)
+        else:
+            output_concatenated = vae.decode(concatenated_latent)
+        output = output_concatenated[:, -chunk_size:]
+    
+    pred_ids = sample_with_strategies(
+        output,
+        generated_ids=None,
+        temperature=0.0,
+        top_k=50,
+        top_p=0.9,
+        repetition_penalty=1.1,
+    )
+
+    return target_tokens, pred_ids
+
+
 # ---------------------------------------------------------------------------
 # Checkpointing
 # ---------------------------------------------------------------------------
@@ -642,11 +821,18 @@ for step in range(num_iterations):
     # --- Eval ---
     if step == 0 or last_step or (args.eval_every > 0 and step % args.eval_every == 0):
         val_loss, val_relative_error, val_relative_error_bins = evaluate(dit, args.eval_steps)
+        val_acc = full_evaluate(dit, vae, val_loader, args.eval_steps)
+
+        val_accs = dict()
+        for name, additional_val_loader in additional_val_loaders.items():
+            val_accs[name] = full_evaluate(dit, vae, additional_val_loader, args.eval_steps)
+
+        val_accs_str = ', '.join([f"{name}: {acc:.2f}" for name, acc in val_accs.items()])
 
         val_relative_error_bins = [f"{e:.2f}" for e in val_relative_error_bins]
 
-        print0(f"Step {step:06d} | Val FM loss: {val_loss:.6f} | Val relative FM error {val_relative_error:.6f} ({' | '.join(val_relative_error_bins)})")
-        wandb_run.log({"step": step, "val/fm_loss": val_loss, "val/fm_relative_error": val_relative_error})
+        print0(f"Step {step:06d} | Val FM loss: {val_loss:.6f} | Val relative FM error: {val_relative_error:.6f} ({' | '.join(val_relative_error_bins)}) | Val acc: {val_acc:.2f} (default), additional: {val_accs_str}")
+        wandb_run.log({"step": step, "val/fm_loss": val_loss, "val/fm_relative_error": val_relative_error, "val/acc": val_acc} | {f"val/acc_{name}": acc for name, acc in val_accs.items()})
 
     # --- Save ---
     if last_step or (args.save_every > 0 and step > 0 and step % args.save_every == 0):

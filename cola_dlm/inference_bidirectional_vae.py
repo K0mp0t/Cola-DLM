@@ -792,31 +792,31 @@ def main():
     print(f"Loading tokenizer from {args.tokenizer_path}...")
     tokenizer = Tokenizer.from_file(args.tokenizer_path)
 
-    dummy_data = {"question": "Statement 1 | Every homomorphic image of a group G is isomorphic to a factor group of G. Statement 2 | The homomorphic images of a group G are the same (up to isomorphism) as the factor groups of G.", "choices": ["True, True", "False, False", "True, False", "False, True"], "answer": "True, True", "id": 6}
-    prompt_str = apply_prompt_template(
-        task='mmlu',
-        context=dummy_data.get("context", ""),
-        question=dummy_data.get("question", ""),
-        answer=dummy_data.get("ground_truth", dummy_data.get("answer", "")),
-        choices=dummy_data.get("choices", None),
-    )
-    ids = tokenizer.encode(prompt_str).ids
-    chunk_size = 128
-    p_pad_len = chunk_size - len(ids) % chunk_size
+    # dummy_data = {"question": "Statement 1 | Every homomorphic image of a group G is isomorphic to a factor group of G. Statement 2 | The homomorphic images of a group G are the same (up to isomorphism) as the factor groups of G.", "choices": ["True, True", "False, False", "True, False", "False, True"], "answer": "True, True", "id": 6}
+    # prompt_str = apply_prompt_template(
+    #     task='mmlu',
+    #     context=dummy_data.get("context", ""),
+    #     question=dummy_data.get("question", ""),
+    #     answer=dummy_data.get("ground_truth", dummy_data.get("answer", "")),
+    #     choices=dummy_data.get("choices", None),
+    # )
+    # ids = tokenizer.encode(prompt_str).ids
+    # chunk_size = 128
+    # p_pad_len = chunk_size - len(ids) % chunk_size
 
-    src_key_padding_mask = torch.cat([
-        torch.zeros((len(ids),), dtype=torch.bool, device=device),
-        torch.ones((p_pad_len,), dtype=torch.bool, device=device)
-    ], dim=0).unsqueeze(0).unsqueeze(0).unsqueeze(0).repeat(1, 1, len(ids) + p_pad_len, 1).to(device)
+    # src_key_padding_mask = torch.cat([
+    #     torch.zeros((len(ids),), dtype=torch.bool, device=device),
+    #     torch.ones((p_pad_len,), dtype=torch.bool, device=device)
+    # ], dim=0).unsqueeze(0).unsqueeze(0).unsqueeze(0).repeat(1, 1, len(ids) + p_pad_len, 1).to(device)
 
-    ids = torch.as_tensor(ids + [100277] * p_pad_len).unsqueeze(0).to(device)
+    # ids = torch.as_tensor(ids + [100277] * p_pad_len).unsqueeze(0).to(device)
 
-    decoded, _, _ = vae.forward(ids, src_key_padding_mask=src_key_padding_mask)
+    # decoded, _, _ = vae.forward(ids, src_key_padding_mask=src_key_padding_mask)
 
-    full_ce = F.cross_entropy(decoded.permute(0, 2, 1), ids)
-    truncated_ce = F.cross_entropy(decoded[:, :-p_pad_len].permute(0, 2, 1), ids[:, :-p_pad_len])
+    # full_ce = F.cross_entropy(decoded.permute(0, 2, 1), ids)
+    # truncated_ce = F.cross_entropy(decoded[:, :-p_pad_len].permute(0, 2, 1), ids[:, :-p_pad_len])
 
-    print(full_ce, truncated_ce)
+    # print(full_ce, truncated_ce)
 
     raw_data = []
     with open(args.input_jsonl, encoding="utf-8") as f:
