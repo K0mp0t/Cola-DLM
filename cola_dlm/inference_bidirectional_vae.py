@@ -386,7 +386,7 @@ def generate_task_repaint_inference(
     # Posterior mode ``(mode() - shift) * scale`` in fp32 — matches the
     # trainer's ``latents_3d = ... .float()`` after the autocast block.
     with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-        attention_masks = [torch.logical_not(e) for e in input_src_key_padding_masks]
+        attention_masks = [torch.logical_not(m) for m in input_src_key_padding_masks]
         enc = vae.encode(input_ids_list, attention_masks)
         latents_list = [((lat - shift) * scale).float() for lat in enc.latents_list]
 

@@ -12,9 +12,8 @@ torchrun \
     --data-dir /scratch/users/k25137033/dlms/languageVAE/data/fineweb \
     --attn-backend sdpa \
     --optimizer adamw \
-    --dit-heads 8 \
     --run="fineweb_default_cola_04b" \
-    --device-batch-size 16 \
+    --device-batch-size 8 \
     --total-batch-size 524288 \
     --target-param-data-ratio 12 
 

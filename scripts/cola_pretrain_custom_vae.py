@@ -410,16 +410,6 @@ def sample_timestep(batch_size):
 # ---------------------------------------------------------------------------
 
 
-def build_block_causal_mask(B, L, block_size):
-    n_blocks = L // block_size + (L % block_size != 0)
-
-    mask = torch.ones((B, 1, n_blocks, n_blocks), dtype=torch.bool).tril()
-    mask = torch.repeat_interleave(mask, block_size, dim=2)
-    mask = torch.repeat_interleave(mask, block_size, dim=3)
-
-    return mask
-
-
 def prepare_batch(inputs, max_padded_tail_len=16):
     B = inputs.shape[0]
 
@@ -445,16 +435,12 @@ def prepare_batch(inputs, max_padded_tail_len=16):
         else:
             pad_len = (bs - L % bs) % bs
             blocks = [F.pad(token_row, (0, pad_len), value=PAD_TOKEN_ID)]
-            # causal_attn_mask = torch.ones((1, L+pad_len, L+pad_len), device=device, dtype=torch.bool).tril()
-            # causal_attn_mask[:, :, -pad_len: -pad_len] = 0
-
-            causal_attn_mask = build_block_causal_mask(1, L, vae.sequence_compression_ratio).to(blocks[0].device)
 
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-            enc = vae.encode(blocks, causal_attn_mask)
+            enc = vae.encode(blocks)
 
             # debug
-            # blocks_rec, _, _ = vae(torch.stack(blocks), causal_attn_mask)
+            # blocks_rec, _, _ = vae(torch.stack(blocks))
             # print(F.cross_entropy(blocks_rec.permute(0, 2, 1), torch.stack(blocks)))
         if args.vae_mode == 'sample' and enc.latent_dists is not None:
             z_0_context = torch.cat([e.sample(args.vae_sample_max_std_context).float() for e in enc.latent_dists], dim=0)

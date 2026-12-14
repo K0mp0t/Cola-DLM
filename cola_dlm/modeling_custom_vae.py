@@ -147,6 +147,16 @@ def init_normal(module, std: float, init_cutoff_factor: Optional[float] = None):
         nn.init.zeros_(module.bias)
 
 
+def build_block_causal_mask(B, L, block_size):
+    n_blocks = L // block_size + (L % block_size != 0)
+
+    mask = torch.ones((B, 1, n_blocks, n_blocks), dtype=torch.bool).tril()
+    mask = torch.repeat_interleave(mask, block_size, dim=2)
+    mask = torch.repeat_interleave(mask, block_size, dim=3)
+
+    return mask
+
+
 # ---------------------------------------------------------------------------
 # Rotary Embedding (not NA-capable)
 # ---------------------------------------------------------------------------
@@ -320,6 +330,7 @@ class CustomTextVAEModel(PreTrainedModel):
         super().__init__(config)
 
         self.latent_dim = config.latent_dim
+        self.is_block_causal = config.is_block_causal
         self.compression_config = config.compression_config
         self.num_heads = config.num_heads
         self.vocab_size = config.vocab_size
@@ -398,7 +409,16 @@ class CustomTextVAEModel(PreTrainedModel):
                 nn.init.zeros_(module.bias)
 
 
+    @property
+    def device(self):
+        return next(self.parameters()).device
+
+
     def encode_legacy(self, x, attention_mask=None):
+        if attention_mask is None and self.is_block_causal:
+            B, L = x.shape[:2]
+            attention_mask = build_block_causal_mask(B, L, self.sequence_compression_ratio).to(self.device)
+
         emb = self.input_embedding(x)
 
         for block, merger in zip(self.encoder_blocks, self.encoder_mergers):
@@ -409,9 +429,12 @@ class CustomTextVAEModel(PreTrainedModel):
 
 
     def encode(self, x, attention_mask=None):
+        if attention_mask is None and self.is_block_causal:
+            attention_mask = [build_block_causal_mask(1, e.shape[0], self.sequence_compression_ratio).to(self.device)[0] for e in x]
+
         if attention_mask is not None:
             if isinstance(attention_mask, torch.Tensor):
-                mutable_attention_mask = [e for e in attention_mask.clone()]
+                mutable_attention_mask = attention_mask.clone()
             else:
                 mutable_attention_mask = attention_mask.copy()
         else:
@@ -419,6 +442,8 @@ class CustomTextVAEModel(PreTrainedModel):
         
         if isinstance(x, list):
             output = list()
+
+            mutable_attention_mask = [e for e in mutable_attention_mask]
 
             for i, e in enumerate(x):
                 attention_mask_ = attention_mask[i].unsqueeze(0) if attention_mask is not None else None
@@ -496,6 +521,10 @@ class CustomTextVAEModel(PreTrainedModel):
     def forward_with_a_list(self, x_list, attention_masks_list=None, src_key_padding_masks_list=None, variance=True):
         resulting_attention_masks_list = list()
 
+        if attention_masks_list is None and self.is_block_causal:
+            B = len(x_list)
+            attention_masks_list = [build_block_causal_mask(1, x_.shape[0], self.sequence_compression_ratio).to(self.device)[0] for x_ in x_list]
+
         if attention_masks_list is None:
             attention_masks_list = [None] * len(x_list)
 
@@ -529,6 +558,10 @@ class CustomTextVAEModel(PreTrainedModel):
 
 
     def forward(self, x, attention_mask=None, src_key_padding_mask=None):
+        if attention_mask is None and self.is_block_causal:
+            B, L = x.shape[:2]
+            attention_mask = build_block_causal_mask(B, L, self.sequence_compression_ratio).to(self.device)
+
         if attention_mask is not None:
             if src_key_padding_mask is not None:
                 resulting_attention_mask = torch.logical_and(attention_mask, torch.logical_not(src_key_padding_mask))

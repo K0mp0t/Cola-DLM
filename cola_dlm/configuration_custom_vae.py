@@ -103,6 +103,7 @@ class CustomTextVAEConfig(PretrainedConfig):
         decoder_num_blocks: int = 5,
         dim: int = 1536,
         latent_dim: int = None,
+        is_block_causal: bool = False,
         patch_size: int = 1,
         compression_config: list = None,
         num_heads: int = 8,
@@ -125,6 +126,7 @@ class CustomTextVAEConfig(PretrainedConfig):
         self.decoder_num_blocks = decoder_num_blocks
         self.dim = dim
         self.latent_dim = latent_dim
+        self.is_block_causal = is_block_causal
         self.patch_size = patch_size
         self.num_heads = num_heads
         self.layer_norm_type = layer_norm_type
