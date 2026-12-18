@@ -88,6 +88,7 @@ parser.add_argument("--eval-every", type=int, default=250, help="-1 = disable")
 parser.add_argument("--eval-steps", type=int, default=20)
 parser.add_argument("--save-every", type=int, default=1000, help="-1 = save only at end")
 parser.add_argument("--val-guidance-scale", type=float, default=7.0)
+parser.add_argument("--val-timesteps", type=int, default=16)
 # Data
 parser.add_argument("--data-dir", type=str, default="cache_nanochat/base_data_climbmix")
 parser.add_argument("--val-data-dirs", type=str, default=list(), nargs="*")
@@ -361,7 +362,9 @@ val_loader = pretrain_data_loader(
 additional_val_loaders = dict()
 for val_data_dir in args.val_data_dirs:
     basename = os.path.basename(val_data_dir)
-    print0(f'adding an additional val dataloader from {val_data_dir} with name {basename}')
+    if basename.startswith('val'):
+        basename = os.path.basename(os.path.dirname(val_data_dir))
+    print(f'adding an additional val dataloader from {val_data_dir} with name {basename}')
     additional_val_loaders[basename] = pretrain_data_loader(args.tokenizer_path, val_data_dir, args.device_batch_size, args.max_seq_len, 
         split="val", device=device, bos_token_id=100257)
 
@@ -582,9 +585,13 @@ def evaluate(dit_model, eval_steps):
     return avg_loss, avg_relative_error, relative_errors_bins.tolist()
 
 
-def full_evaluate(dit, vae, val_loader, eval_steps):
+def full_evaluate(dit_ddp, vae, val_loader, eval_steps):
+    if ddp_world_size > 1:
+        dit = dit_ddp.module
+    else:
+        dit = dit_ddp
+
     dit.eval()
-    vae.eval()
 
     accs = list()
 
@@ -597,7 +604,13 @@ def full_evaluate(dit, vae, val_loader, eval_steps):
 
     accs = torch.cat(accs)
 
-    return accs.float().mean().item()
+    dit.train()
+
+    acc = accs.float().mean()
+    if ddp_world_size > 1:
+        dist.all_reduce(acc, op=dist.ReduceOp.AVG)
+
+    return acc.item()
 
 
 def full_evaluate_batch(batch, dit, vae):
@@ -683,11 +696,12 @@ def full_evaluate_batch(batch, dit, vae):
         .unsqueeze(-1)
     )
 
-    dt = T / 16
+    args.val_timesteps = 16
+    dt = 1 / args.val_timesteps
     
-    for timestep_num in range(16):
-        t_curr = T - dt * timestep_num
-        t_next = T - dt * (timestep_num + 1)
+    for timestep_num in range(args.val_timesteps):
+        t_curr = T * (1 - (timestep_num / args.val_timesteps))
+        t_next = T * (1 - ((timestep_num + 1) / args.val_timesteps))
 
         if isinstance(t_curr, float) or (torch.is_tensor(t_curr) and len(t_curr.shape) == 0):
             ts_batch = torch.full((txt.shape[0],), t_curr, device=device)
@@ -721,7 +735,7 @@ def full_evaluate_batch(batch, dit, vae):
                 use_kv_cache=False,
             ).txt_sample
     
-        s = cfg_scale_first_block if step == 0 else GUIDANCE_SCALE
+        s = cfg_scale_first_block if step == 0 else args.val_guidance_scale
         drift = s * (drift_cond - drift_uncond) + drift_uncond
         txt = txt - drift * dt
 
@@ -799,11 +813,11 @@ for step in range(num_iterations):
         for name, additional_val_loader in additional_val_loaders.items():
             val_accs[name] = full_evaluate(dit, vae, additional_val_loader, args.eval_steps)
 
-        val_accs_str = ', '.join([f"{name}: {acc:.2f}" for name, acc in val_accs.items()])
+        val_accs_str = ', '.join([f"{acc:.2f} ({name})" for name, acc in val_accs.items()])
 
         val_relative_error_bins = [f"{e:.2f}" for e in val_relative_error_bins]
 
-        print0(f"Step {step:06d} | Val FM loss: {val_loss:.6f} | Val relative FM error: {val_relative_error:.6f} ({' | '.join(val_relative_error_bins)}) | Val acc: {val_acc:.2f} (default), additional: {val_accs_str}")
+        print0(f"Step {step:06d} | Val FM loss: {val_loss:.6f} | Val relative FM error: {val_relative_error:.6f} ({' | '.join(val_relative_error_bins)}) | Val acc: {val_acc:.2f} (default), {val_accs_str}")
         wandb_run.log({"step": step, "val/fm_loss": val_loss, "val/fm_relative_error": val_relative_error, "val/acc": val_acc} | {f"val/acc_{name}": acc for name, acc in val_accs.items()})
 
     # --- Save ---
