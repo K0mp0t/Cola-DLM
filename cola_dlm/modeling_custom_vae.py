@@ -414,10 +414,13 @@ class CustomTextVAEModel(PreTrainedModel):
         return next(self.parameters()).device
 
 
-    def encode_legacy(self, x, attention_mask=None):
+    def encode_legacy(self, x, attention_mask=None, src_key_padding_mask=None):
         if attention_mask is None and self.is_block_causal:
             B, L = x.shape[:2]
             attention_mask = build_block_causal_mask(B, L, self.sequence_compression_ratio).to(self.device)
+
+        if src_key_padding_mask is not None:
+            attention_mask = torch.logical_and(attention_mask, torch.logical_not(src_key_padding_mask))
 
         emb = self.input_embedding(x)
 
@@ -428,9 +431,12 @@ class CustomTextVAEModel(PreTrainedModel):
         return emb
 
 
-    def encode(self, x, attention_mask=None):
+    def encode(self, x, attention_mask=None, src_key_padding_mask=None):
         if attention_mask is None and self.is_block_causal:
             attention_mask = [build_block_causal_mask(1, e.shape[0], self.sequence_compression_ratio).to(self.device)[0] for e in x]
+
+        if src_key_padding_mask is not None:
+            attention_mask = [torch.logical_and(am, torch.logical_not(pm)) for am, pm in zip(attention_mask, src_key_padding_mask)]
 
         if attention_mask is not None:
             if isinstance(attention_mask, torch.Tensor):
@@ -442,6 +448,7 @@ class CustomTextVAEModel(PreTrainedModel):
         
         if isinstance(x, list):
             output = list()
+            mean = list()
 
             mutable_attention_mask = [e for e in mutable_attention_mask]
 
@@ -454,12 +461,14 @@ class CustomTextVAEModel(PreTrainedModel):
                     emb = block(emb, attention_mask_)
                     emb, attention_mask_ = merger(emb, attention_mask_)
 
-                mean, logvar = self.get_distribution_params(emb)
-                logvar = torch.clamp(logvar, -10, 10)
-                output.append(torch.cat((mean, logvar), dim=-1).squeeze(0))
+                sample_mean, sample_logvar = self.get_distribution_params(emb)
+                sample_logvar = torch.clamp(sample_logvar, -10, 10)
+                output.append(torch.cat((sample_mean, sample_logvar), dim=-1).squeeze(0))
 
                 if mutable_attention_mask is not None:
                     mutable_attention_mask[i] = attention_mask_
+                
+                mean.append(sample_mean)
 
         else:
             mutable_attention_mask = torch.stack(mutable_attention_mask)

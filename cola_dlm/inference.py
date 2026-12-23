@@ -216,7 +216,7 @@ def apply_prompt_template(task: str, context: str, question: str, answer: str, c
             "End:"
         )
     else:
-        return question
+        raise NotImplementedError(f'Task {task} is not supported')
 
 
 # ---------------------------------------------------------------------------

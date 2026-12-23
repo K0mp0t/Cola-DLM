@@ -30,6 +30,7 @@ from contextlib import nullcontext
 
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 
+from tokenizers import Tokenizer
 import torch
 import torch.distributed as dist
 from torch.nn import functional as F
@@ -92,7 +93,8 @@ parser.add_argument("--val-guidance-scale", type=float, default=7.0)
 parser.add_argument("--val-timesteps", type=int, default=16)
 # Data
 parser.add_argument("--data-dir", type=str, default="cache_nanochat/base_data_climbmix")
-parser.add_argument("--val-data-dirs", type=str, default=list(), nargs="*")
+parser.add_argument("--val-nwp-data-dirs", type=str, default=list(), nargs="*")
+parser.add_argument("--val-data-filepaths", type=str, default=list(), nargs="*")
 # Attention backend
 parser.add_argument("--attn-backend", type=str, default="naive", choices=["naive", "sdpa", "flex"],
                     help="Attention backend: 'naive' (manual matmul), 'sdpa' (PyTorch SDPA), 'flex' (FlexAttention)")
@@ -142,7 +144,8 @@ from cola_dlm import ColaTextVAEModel, ColaDiTModel
 from cola_dlm.modeling_custom_vae import CustomTextVAEModel
 from cola_dlm.configuration_cola_dit import ColaDiTConfig
 from cola_dlm.attention_utils import create_2l_block_causal_mask
-from cola_dlm.inference import sample_with_strategies
+from cola_dlm.inference_bidirectional_vae import sample_with_strategies, generate_task_repaint_inference
+from cola_dlm.eval_utils import get_score
 
 attn_backend = args.attn_backend
 if attn_backend != "naive":
@@ -351,6 +354,7 @@ def get_weight_decay_schedule(step):
 from cola_dlm.dataloader import pretrain_data_loader
 
 PAD_TOKEN_ID = 100277
+tokenizer = Tokenizer.from_file(args.tokenizer_path)
 
 print0("Initializing data loader...")
 data_dir = os.path.abspath(args.data_dir)
@@ -365,13 +369,30 @@ val_loader = pretrain_data_loader(
 )
 
 additional_val_loaders = dict()
-for val_data_dir in args.val_data_dirs:
+for val_data_dir in args.val_nwp_data_dirs:
     basename = os.path.basename(val_data_dir)
     if basename.startswith('val'):
         basename = os.path.basename(os.path.dirname(val_data_dir))
-    print(f'adding an additional val dataloader from {val_data_dir} with name {basename}')
+    print0(f'adding an additional val dataloader from {val_data_dir} with name {basename}')
     additional_val_loaders[basename] = pretrain_data_loader(args.tokenizer_path, val_data_dir, args.device_batch_size, args.max_seq_len, 
         split="val", device=device, bos_token_id=100257)
+
+
+additional_val_data = dict()
+for val_data_filepath in args.val_data_filepaths:
+    task_name = os.path.basename(val_data_filepath).split('.')[0]
+
+    print0(f'adding an additional val data source from {val_data_filepath} with name {task_name}')
+
+    val_data = list()
+    with open(val_data_filepath, encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                val_data.append(json.loads(line))
+            if len(val_data) >= args.eval_steps * args.device_batch_size * ddp_world_size:
+                break
+    val_data = val_data[ddp_rank::ddp_world_size]
+    additional_val_data[task_name] = val_data
 
 # ---------------------------------------------------------------------------
 # Block size sampling
@@ -614,7 +635,7 @@ def evaluate(dit_model, eval_steps):
     return avg_loss, avg_relative_error, relative_errors_bins.tolist()
 
 
-def full_evaluate(dit_ddp, vae, val_loader, eval_steps):
+def extended_evaluate_nwp(dit_ddp, vae, val_loader, eval_steps):
     if ddp_world_size > 1:
         dit = dit_ddp.module
     else:
@@ -628,7 +649,7 @@ def full_evaluate(dit_ddp, vae, val_loader, eval_steps):
         if i >= eval_steps:
             break
 
-        target_tokens, pred_tokens = full_evaluate_batch(batch, dit, vae)
+        target_tokens, pred_tokens = extended_evaluate_batch_nwp(batch, dit, vae)
         accs.append(target_tokens[:, 0] == pred_tokens[:, 0])
 
     accs = torch.cat(accs)
@@ -642,7 +663,7 @@ def full_evaluate(dit_ddp, vae, val_loader, eval_steps):
     return acc.item()
 
 
-def full_evaluate_batch(batch, dit, vae):
+def extended_evaluate_batch_nwp(batch, dit, vae):
     inputs, targets, _ = batch
 
     block_size = dit.block_size
@@ -675,9 +696,6 @@ def full_evaluate_batch(batch, dit, vae):
     
     txt_prefix = txt_prefix.reshape(-1, txt_prefix.shape[-1])
     ts_prefix = torch.zeros(txt_prefix.shape[0], device=device, dtype=torch.bfloat16)
-    
-    for block in dit.blocks:
-        block.set_kv_cache(False)
     
     with torch.autocast(device_type="cuda", dtype=torch.bfloat16), torch.no_grad():
         _ = dit(
@@ -725,7 +743,6 @@ def full_evaluate_batch(batch, dit, vae):
         .unsqueeze(-1)
     )
 
-    args.val_timesteps = 16
     dt = 1 / args.val_timesteps
     
     for timestep_num in range(args.val_timesteps):
@@ -770,6 +787,9 @@ def full_evaluate_batch(batch, dit, vae):
 
         denoising_step += 1
 
+    for block in dit.blocks:
+        block.set_kv_cache(False)
+
     concatenated_latent = torch.cat([txt_prefix.reshape(batch_size, -1, latent_size), txt.reshape(batch_size, dit.block_size, latent_size)], dim=1)
     
     with torch.autocast(device_type="cuda", dtype=torch.bfloat16), torch.no_grad():
@@ -791,6 +811,57 @@ def full_evaluate_batch(batch, dit, vae):
     )
 
     return target_tokens, pred_ids
+
+
+def extended_evaluate_task(dit_ddp, vae, tokenizer, task_name, task_data, threshold=1.0):
+    if ddp_world_size > 1:
+        dit = dit_ddp.module
+    else:
+        dit = dit_ddp
+
+    dit.eval()
+
+    tasks = {
+        'lambada': 'nwp',
+        'climbmix': 'nwp',
+        'fineweb': 'nwp',
+        'mmlu': 'choice',
+        'siqa': 'choice',
+        'obqa': 'choice',
+        'race': 'choice'
+    }
+
+    task_type = tasks.get(task_name, 'unknown')
+
+    task_results = list()
+    for batch_start in range(0, len(task_data), args.device_batch_size):
+        batch_data = task_data[batch_start : batch_start + args.device_batch_size]
+        batch_results = generate_task_repaint_inference(
+            dit=dit,
+            vae=vae,
+            tokenizer=tokenizer,
+            prompts=batch_data,
+            task_name=task_name,
+            device=device,
+            T=args.T,
+            timestep_num=args.val_timesteps,
+            guidance_scale=args.val_guidance_scale
+        )
+        task_results.extend(batch_results)
+
+    scores = [get_score(e['generate'], e['ground_truth'], task_type, e['choices']) for e in task_results]
+
+    scores = [float(s > threshold) for s in scores]
+
+    mean_score = sum(scores) / len(scores)
+    mean_score = torch.tensor([mean_score], device=device)
+
+    dit.train()
+
+    if ddp_world_size > 1:
+        dist.all_reduce(mean_score, op=dist.ReduceOp.AVG)
+
+    return mean_score.item()
 
 
 # ---------------------------------------------------------------------------
@@ -835,18 +906,22 @@ for step in range(num_iterations):
     # --- Eval ---
     if step == 0 or last_step or (args.eval_every > 0 and step % args.eval_every == 0):
         val_loss, val_relative_error, val_relative_error_bins = evaluate(dit, args.eval_steps)
-        val_acc = full_evaluate(dit, vae, val_loader, args.eval_steps)
+        val_acc = extended_evaluate_nwp(dit, vae, val_loader, args.eval_steps)
+
+        for task_name, task_loader in additional_val_loaders.items():
+            val_accs[task_name] = extended_evaluate_nwp(dit, vae, task_loader, args.eval_steps)
 
         val_accs = dict()
-        for name, additional_val_loader in additional_val_loaders.items():
-            val_accs[name] = full_evaluate(dit, vae, additional_val_loader, args.eval_steps)
+
+        for task_name, task_data in additional_val_data.items():
+            val_accs[task_name] = extended_evaluate_task(dit, vae, tokenizer, task_name, task_data)
 
         val_accs_str = ', '.join([f"{acc:.2f} ({name})" for name, acc in val_accs.items()])
 
         val_relative_error_bins = [f"{e:.2f}" for e in val_relative_error_bins]
 
         print0(f"Step {step:06d} | Val FM loss: {val_loss:.6f} | Val relative FM error: {val_relative_error:.6f} ({' | '.join(val_relative_error_bins)}) | Val acc: {val_acc:.2f} (default), {val_accs_str}")
-        wandb_run.log({"step": step, "val/fm_loss": val_loss, "val/fm_relative_error": val_relative_error, "val/acc": val_acc} | {f"val/acc_{name}": acc for name, acc in val_accs.items()})
+        wandb_run.log({"step": step, "val/fm_loss": val_loss, "val/fm_relative_error": val_relative_error, "val/acc": val_acc} | {f"val/{name}": acc for name, acc in val_accs.items()})
 
     # --- Save ---
     if last_step or (args.save_every > 0 and step > 0 and step % args.save_every == 0):

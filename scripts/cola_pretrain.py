@@ -585,7 +585,7 @@ def evaluate(dit_model, eval_steps):
     return avg_loss, avg_relative_error, relative_errors_bins.tolist()
 
 
-def full_evaluate(dit_ddp, vae, val_loader, eval_steps):
+def extended_evaluate(dit_ddp, vae, val_loader, eval_steps):
     if ddp_world_size > 1:
         dit = dit_ddp.module
     else:
@@ -599,7 +599,7 @@ def full_evaluate(dit_ddp, vae, val_loader, eval_steps):
         if i >= eval_steps:
             break
 
-        target_tokens, pred_tokens = full_evaluate_batch(batch, dit, vae)
+        target_tokens, pred_tokens = extended_evaluate_batch(batch, dit, vae)
         accs.append(target_tokens[:, 0] == pred_tokens[:, 0])
 
     accs = torch.cat(accs)
@@ -613,7 +613,7 @@ def full_evaluate(dit_ddp, vae, val_loader, eval_steps):
     return acc.item()
 
 
-def full_evaluate_batch(batch, dit, vae):
+def extended_evaluate_batch(batch, dit, vae):
     inputs, targets, _ = batch
 
     block_size = dit.block_size
@@ -807,11 +807,11 @@ for step in range(num_iterations):
     if step == 0 or last_step or (args.eval_every > 0 and step % args.eval_every == 0):
         val_loss, val_relative_error, val_relative_error_bins = evaluate(dit, args.eval_steps)
 
-        val_acc = full_evaluate(dit, vae, val_loader, args.eval_steps)
+        val_acc = extended_evaluate(dit, vae, val_loader, args.eval_steps)
 
         val_accs = dict()
         for name, additional_val_loader in additional_val_loaders.items():
-            val_accs[name] = full_evaluate(dit, vae, additional_val_loader, args.eval_steps)
+            val_accs[name] = extended_evaluate(dit, vae, additional_val_loader, args.eval_steps)
 
         val_accs_str = ', '.join([f"{acc:.2f} ({name})" for name, acc in val_accs.items()])
 
