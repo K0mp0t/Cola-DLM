@@ -85,6 +85,45 @@ def _as_flat_long(x: torch.LongTensor) -> torch.LongTensor:
     return x.flatten() if x.ndim > 1 else x
 
 
+def create_na_bidirectional_mask(
+    txt_shape: torch.LongTensor,
+    txt_q_shape: torch.LongTensor,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+
+    k_lens = _as_flat_long(txt_shape)
+    q_lens = _as_flat_long(txt_q_shape)
+    assert k_lens.shape == q_lens.shape, (
+        f"txt_shape {txt_shape.shape} and txt_q_shape {txt_q_shape.shape} " "must describe the same batch"
+    )
+
+    B = int(k_lens.shape[0])
+    L_k = int(k_lens.sum().item())
+    L_q = int(q_lens.sum().item())
+
+    if dtype.is_floating_point:
+        min_val = torch.finfo(dtype).min
+    else:
+        min_val = torch.iinfo(dtype).min
+    mask = torch.full((L_q, L_k), min_val, dtype=dtype, device=device)
+    zero_val = 0.0 if dtype.is_floating_point else 0
+
+    prev_q = 0
+    prev_k = 0
+
+    for b in range(B):
+        curr_q = int(q_lens[b].item())
+        curr_k = int(k_lens[b].item())
+        
+        mask[prev_q: prev_q + curr_q, prev_k: prev_k + curr_k] = zero_val
+
+        prev_q += curr_q
+        prev_k += curr_k
+
+    return mask
+
+
 def create_na_block_causal_mask(
     txt_shape: torch.LongTensor,
     txt_q_shape: torch.LongTensor,
