@@ -86,9 +86,9 @@ parser.add_argument("--block-size-probs", type=str, default=None)
 parser.add_argument("--prompt-block-prob", type=float, default=0.05)
 # Eval / Save
 parser.add_argument("--eval-every", type=int, default=250, help="-1 = disable")
-parser.add_argument("--eval-steps", type=int, default=20)
+parser.add_argument("--eval-steps", type=int, default=10)
 parser.add_argument("--save-every", type=int, default=1000, help="-1 = save only at end")
-parser.add_argument("--val-timesteps", type=int, default=16)
+parser.add_argument("--val-timesteps", type=int, default=32)
 # Data
 parser.add_argument("--data-dir", type=str, default="cache_nanochat/base_data_climbmix")
 parser.add_argument("--val-data-dir", type=str, default=None)
@@ -138,7 +138,7 @@ else:
 from cola_dlm import ColaTextVAEModel, ColaDiTModel
 from cola_dlm.modeling_custom_vae import CustomTextVAEModel
 from cola_dlm.configuration_cola_dit import ColaDiTConfig
-from cola_dlm.inference_bidirectional_vae import sample_with_strategies, generate_task_repaint_inference
+from cola_dlm.inference_custom_vae import sample_with_strategies, generate_task_repaint_inference
 from cola_dlm.attention_utils import create_na_bidirectional_mask
 from cola_dlm.eval_utils import GenPerplexityScorer
 
@@ -378,12 +378,14 @@ def sample_block_size():
 # Noisy copy construction
 # ---------------------------------------------------------------------------
 def build_noisy_sample_pretrain(z_0, t_val, z_1):
-    L = z_0.shape[0]
+    B, L = z_0.shape[:2]
+
     z_noisy = (1 - t_val) * z_0 + t_val * z_1
-    ts_noisy = torch.full((L,), t_val * T, device=z_0.device)
+    ts_noisy = torch.empty((B, L), device=z_0.device)
+    ts_noisy[torch.arange(B)] = t_val[:, 0] * T
     target = z_1 - z_0
 
-    return z_noisy, target, ts_noisy
+    return z_noisy, target, ts_noisy.reshape(-1)
 
 
 # ---------------------------------------------------------------------------
@@ -402,27 +404,25 @@ def sample_timestep(batch_size):
 
 
 def prepare_batch(inputs):
-    B = inputs.shape[0]
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        enc = vae.encode(inputs)
 
-    batch = []
-    for i in range(B):
-        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-            enc = vae.encode(inputs)
+    if args.vae_mode == "sample" and enc.latent_dists is not None:
+        latents = [
+            e.sample(args.vae_sample_max_std_target).float()
+            for e in enc.latent_dists
+        ]
+    else:
+        latents = [e.float() for e in enc.latents_list]
 
-        if args.vae_mode == 'sample' and enc.latent_dists is not None:
-            z_0 = torch.cat([e.sample(args.vae_sample_max_std_target).float() for e in enc.latent_dists], dim=0)
-        else:
-            z_0 = torch.cat([e.float() for e in enc.latents_list], dim=0)
-
-        z_0 = (z_0 - vae.shifting_factor) * vae.scaling_factor
-        batch.append(z_0)
-    return batch
+    return [(z - vae.shifting_factor) * vae.scaling_factor for z in latents]
 
 # ---------------------------------------------------------------------------
 # Flow matching step
 # ---------------------------------------------------------------------------
 def flow_matching_step(dit_model, batch):
     B = len(batch)
+    L, D = batch[0].shape
     t = sample_timestep(B)
 
     extended_list = []
@@ -434,38 +434,40 @@ def flow_matching_step(dit_model, batch):
 
     noisy_first = (attn_backend == "flex")
 
-    for i, z_0 in enumerate(batch):
-        z_1 = torch.randn_like(z_0)
-        z_noisy, target_vel, ts_noisy = build_noisy_sample_pretrain(z_0, t[i].item(), z_1)
+    # for i, z_0 in enumerate(batch):
+    #     z_1 = torch.randn_like(z_0)
+    #     z_noisy, target_vel, ts_noisy = build_noisy_sample_pretrain(z_0, t[i], z_1)
 
-        extended_list.append(z_noisy)
-        ts_list.append(ts_noisy)
+    #     extended_list.append(z_noisy)
+    #     ts_list.append(ts_noisy)
 
-        target_list.append(target_vel)
-        seq_lens.append(z_0.shape[0])
+    #     target_list.append(target_vel)
+    #     seq_lens.append(z_0.shape[0])
 
-        positions = torch.arange(z_0.shape[0], device=device)
-        k_pos_list.append(positions)
-        q_pos_list.append(positions)
+    #     positions = torch.arange(z_0.shape[0], device=device)
+    #     k_pos_list.append(positions)
+    #     q_pos_list.append(positions)
 
-    txt = torch.cat(extended_list, dim=0)
-    txt_shape = torch.tensor([[el] for el in seq_lens], dtype=torch.long, device=device)
+    batch = torch.stack(batch)
+
+    z_1 = torch.randn_like(batch)
+    z_noisy, target_vel, ts_noisy = build_noisy_sample_pretrain(batch, t.unsqueeze(1).unsqueeze(1), z_1)
+
+    seq_lens = [L for _ in range(B)]
+    positions = [torch.arange(L, device=device) for _ in range(B)]
+
+    txt = z_noisy.reshape(B * L, D)
+    txt_shape = torch.tensor([[L] for _ in range(B)], dtype=torch.long, device=device)
     txt_q_shape = txt_shape.clone()
 
-    k_position_ids = torch.cat(k_pos_list, dim=0)
-    q_position_ids = torch.cat(q_pos_list, dim=0)
-    timestep = torch.cat(ts_list, dim=0)
+    k_position_ids = torch.cat(positions, dim=0)
+    q_position_ids = torch.cat(positions, dim=0)
+    timestep = (t * T).repeat_interleave(L)
 
     attn_mask = create_na_bidirectional_mask(
         txt_shape, txt_q_shape,
         dtype=torch.bfloat16, device=device,
     )
-
-    # import matplotlib.pyplot as plt
-    # fig, ax = plt.subplots(figsize=(15, 15))
-    # ax.matshow(attn_mask.float().cpu().numpy())
-
-    # fig.savefig('mask.png')
 
     with torch.autocast("cuda", dtype=torch.bfloat16):
         out = dit_model(
@@ -479,6 +481,7 @@ def flow_matching_step(dit_model, batch):
         )
 
     # Extract predictions from the noisy copy
+
     pred_list = []
     offset = 0
     for i, sl in enumerate(seq_lens):
@@ -487,7 +490,7 @@ def flow_matching_step(dit_model, batch):
         offset += sl
 
     pred = torch.stack(pred_list, dim=0).float()
-    target = torch.stack(target_list, dim=0)
+    target = target_vel
 
     error = ((pred - target) ** 2).mean(dim=-1)
     loss = error.mean()
@@ -495,7 +498,7 @@ def flow_matching_step(dit_model, batch):
     target_energy = target.square().mean(dim=-1)
     # relative_error = ((error * loss_mask).sum() / (target_energy * loss_mask).sum().clamp_min(1e-8))
 
-    relative_errors = (error.mean(-1)).clamp_min(1e-8)
+    relative_errors = (error.sum(-1) / target_energy.sum(-1).clamp_min(1e-8))
 
     return loss, relative_errors, t
 
@@ -747,8 +750,11 @@ for step in range(num_iterations):
             group["momentum"] = get_muon_momentum(step)
             group["weight_decay"] = get_weight_decay_schedule(step)
 
-    grad_norm = torch.nn.utils.get_total_norm((orig_dit if ddp_world_size > 1 else dit).parameters()).item()
-
+    grad_norm = torch.nn.utils.get_total_norm([
+        p.grad for p in orig_dit.parameters()
+        if p.grad is not None
+    ]).item()
+    
     # Gradient clipping
     if args.grad_clip > 0:
         clip_params = (orig_dit if ddp_world_size > 1 else dit).parameters()

@@ -142,7 +142,7 @@ from cola_dlm import ColaTextVAEModel, ColaDiTModel
 from cola_dlm.modeling_custom_vae import CustomTextVAEModel
 from cola_dlm.configuration_cola_dit import ColaDiTConfig
 from cola_dlm.attention_utils import create_na_block_causal_mask
-from cola_dlm.inference_bidirectional_vae import sample_with_strategies
+from cola_dlm.inference_custom_vae import sample_with_strategies
 from cola_dlm.eval_utils import compute_rouge
 
 attn_backend = args.attn_backend
@@ -171,6 +171,7 @@ dit_config = ColaDiTConfig(
     patch_size=1,
     block_size=args.dit_block_size,
 )
+
 dit = ColaDiTModel(dit_config).to(device).train()
 
 torch.cuda.empty_cache()

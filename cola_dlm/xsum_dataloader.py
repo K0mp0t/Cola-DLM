@@ -131,6 +131,9 @@ def xsum_data_loader(
             tgt_padding_mask[:, :len(tgt_ids), :len(tgt_ids)] = 0
             tgt_ids += [pad_token_id] * (max_tgt_len - len(tgt_ids))
 
+            if len(src_ids) < 10 or len(tgt_ids) < 10:
+                continue
+
             doc_buffer.append((torch.as_tensor(src_ids, dtype=torch.long, device=device), torch.as_tensor(tgt_ids, dtype=torch.long, device=device), tgt_padding_mask))
 
     use_cuda = device == "cuda" or (isinstance(device, torch.device) and device.type == "cuda")

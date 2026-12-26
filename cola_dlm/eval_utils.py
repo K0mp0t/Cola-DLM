@@ -233,12 +233,13 @@ class GenPerplexityScorer(object):
             batch_attn_mask = attention_masks[batch_start: batch_end].to(self.device)
 
             nlls = self._compute_batch_nlls(batch_samples, batch_attn_mask)
+            nlls = nlls.masked_fill(batch_attn_mask == 0, 0.0)
 
             values.append(nlls.detach().cpu())
-            tokens_seen.extend([s.numel() for s in batch_samples])
+            tokens_seen.append(batch_attn_mask.sum(-1).cpu())
 
         values = torch.cat(values).sum(axis=-1)
-        tokens_seen = torch.as_tensor(tokens_seen)
+        tokens_seen = torch.cat(tokens_seen)
         per_sample_ppl = torch.exp(values / tokens_seen)
 
         return per_sample_ppl

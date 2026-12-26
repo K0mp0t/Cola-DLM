@@ -98,7 +98,6 @@ parser.add_argument("--val-data-filepaths", type=str, default=list(), nargs="*")
 # Attention backend
 parser.add_argument("--attn-backend", type=str, default="naive", choices=["naive", "sdpa", "flex"],
                     help="Attention backend: 'naive' (manual matmul), 'sdpa' (PyTorch SDPA), 'flex' (FlexAttention)")
-parser.add_argument("--max-padded-tail-len", type=int, default=0)
 parser.add_argument("--vae-sample-max-std-context", type=float, default=1)
 parser.add_argument("--vae-sample-max-std-target", type=float, default=1)
 args = parser.parse_args()
@@ -144,7 +143,7 @@ from cola_dlm import ColaTextVAEModel, ColaDiTModel
 from cola_dlm.modeling_custom_vae import CustomTextVAEModel
 from cola_dlm.configuration_cola_dit import ColaDiTConfig
 from cola_dlm.attention_utils import create_2l_block_causal_mask
-from cola_dlm.inference_bidirectional_vae import sample_with_strategies, generate_task_repaint_inference
+from cola_dlm.inference_custom_vae import sample_with_strategies, generate_task_repaint_inference
 from cola_dlm.eval_utils import get_score
 
 attn_backend = args.attn_backend
@@ -445,7 +444,7 @@ def sample_timestep(batch_size):
 # ---------------------------------------------------------------------------
 
 
-def prepare_batch(inputs, max_padded_tail_len=16):
+def prepare_batch(inputs):
     B = inputs.shape[0]
 
     batch = []
@@ -454,22 +453,8 @@ def prepare_batch(inputs, max_padded_tail_len=16):
         token_row = inputs[i]
         L = token_row.shape[0]
 
-        if max_padded_tail_len > 0:
-            num_blocks = int(L // bs) + (L % bs != 0)
-            block_paddings = torch.randint(0, max_padded_tail_len, (num_blocks,))
-            token_row = token_row[block_paddings.sum():]
-
-            blocks = torch.full((num_blocks, bs), fill_value=PAD_TOKEN_ID, dtype=torch.long, device=device)
-            last_idx = 0
-            for i, block_padding in enumerate(block_paddings):
-                non_padding_tokens = bs - block_padding
-                blocks[i, :non_padding_tokens] = token_row[last_idx: last_idx + non_padding_tokens]
-
-                last_idx += non_padding_tokens
-
-        else:
-            pad_len = (bs - L % bs) % bs
-            blocks = [F.pad(token_row, (0, pad_len), value=PAD_TOKEN_ID)]
+        pad_len = (bs - L % bs) % bs
+        blocks = [F.pad(token_row, (0, pad_len), value=PAD_TOKEN_ID)]
 
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
             enc = vae.encode(blocks)
@@ -602,7 +587,7 @@ def evaluate(dit_model, eval_steps):
     relative_errors_bins = [list() for _ in range(10)]
     for _ in range(eval_steps):
         inputs, _, _ = next(val_loader)
-        batch = prepare_batch(inputs, 0)
+        batch = prepare_batch(inputs)
 
         loss, relative_errors_, ts = flow_matching_step(dit_model, batch)
         relative_error = relative_errors_.mean()
@@ -908,10 +893,10 @@ for step in range(num_iterations):
         val_loss, val_relative_error, val_relative_error_bins = evaluate(dit, args.eval_steps)
         val_acc = extended_evaluate_nwp(dit, vae, val_loader, args.eval_steps)
 
+        val_accs = dict()
+
         for task_name, task_loader in additional_val_loaders.items():
             val_accs[task_name] = extended_evaluate_nwp(dit, vae, task_loader, args.eval_steps)
-
-        val_accs = dict()
 
         for task_name, task_data in additional_val_data.items():
             val_accs[task_name] = extended_evaluate_task(dit, vae, tokenizer, task_name, task_data)
@@ -938,7 +923,7 @@ for step in range(num_iterations):
             ctx = nullcontext() if is_last_micro else dit.no_sync()
         with ctx:
             inputs, _, _ = next(train_loader)
-            batch = prepare_batch(inputs, args.max_padded_tail_len)
+            batch = prepare_batch(inputs)
             loss, relative_errors, ts = flow_matching_step(dit, batch)
             relative_error = relative_errors.mean()
             train_loss += loss.detach() / grad_accum_steps
@@ -956,8 +941,11 @@ for step in range(num_iterations):
             group["momentum"] = get_muon_momentum(step)
             group["weight_decay"] = get_weight_decay_schedule(step)
 
-    grad_norm = torch.nn.utils.get_total_norm((orig_dit if ddp_world_size > 1 else dit).parameters()).item()
-
+    grad_norm = torch.nn.utils.get_total_norm([
+        p.grad for p in orig_dit.parameters()
+        if p.grad is not None
+    ]).item()
+    
     # Gradient clipping
     if args.grad_clip > 0:
         clip_params = (orig_dit if ddp_world_size > 1 else dit).parameters()
